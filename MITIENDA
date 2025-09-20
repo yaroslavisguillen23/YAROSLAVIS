@@ -1,0 +1,246 @@
+[
+  {
+    "id": "prod-1",
+    "title": "Botella 1",
+    "price": 25.0,
+    "image_url": "/sample1.jpg"
+  },
+  {
+    "id": "prod-2",
+    "title": "Botella 2",
+    "price": 30.0,
+    "image_url": "/sample2.jpg"
+  },
+  {
+    "id": "prod-3",
+    "title": "Botella 3",
+    "price": 20.0,
+    "image_url": "/sample3.jpg"
+  }
+]
+import { Pool } from 'pg';
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }
+});
+
+const SHIPPING = parseFloat(process.env.SHIPPING_COST || '6.50');
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+  const { name, whatsapp, items } = req.body || {};
+  if (!name || !whatsapp || !Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: 'Faltan datos' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const day = new Date().toISOString().slice(0,10); // YYYY-MM-DD
+    const up = await client.query(
+      `INSERT INTO order_counters(day, seq) VALUES($1, 1)
+       ON CONFLICT (day) DO UPDATE SET seq = order_counters.seq + 1
+       RETURNING seq`, [day]
+    );
+    const seq = up.rows[0].seq;
+    const orderNumber = `ORD-${day}-${String(seq).padStart(3,'0')}`;
+    const subtotal = items.reduce((s,it) => s + (parseFloat(it.unit_price)||0) * (parseInt(it.quantity)||0), 0);
+    const total = parseFloat((subtotal + SHIPPING).toFixed(2));
+
+    const insertOrder = await client.query(
+      `INSERT INTO orders(order_number, customer_name, customer_whatsapp, subtotal, shipping, total)
+       VALUES($1,$2,$3,$4,$5,$6) RETURNING id, order_number, subtotal, shipping, total`,
+      [orderNumber, name, whatsapp, subtotal, SHIPPING, total]
+    );
+    const orderId = insertOrder.rows[0].id;
+
+    const insertText = `INSERT INTO order_items(order_id, product_id, title, unit_price, quantity, line_total) VALUES ($1,$2,$3,$4,$5,$6)`;
+    for (const it of items) {
+      const lineTotal = (parseFloat(it.unit_price)||0) * (parseInt(it.quantity)||0);
+      await client.query(insertText, [orderId, it.product_id || null, it.title, it.unit_price, it.quantity, lineTotal]);
+    }
+
+    await client.query('COMMIT');
+    return res.json({ ok: true, order: { orderNumber: orderNumber, subtotal: subtotal, shipping: SHIPPING, total: total } });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error(err);
+    return res.status(500).json({ error: 'error interno' });
+  } finally {
+    client.release();
+  }
+}
+import '../styles/globals.css'
+
+export default function App({ Component, pageProps }) { return <Component {...pageProps} /> }
+
+import { useEffect, useState } from 'react';
+
+export default function Home() {
+  const [products, setProducts] = useState([]);
+  const [cart, setCart] = useState([]);
+  const [name, setName] = useState('');
+  const [whatsapp, setWhatsapp] = useState('');
+  const [orderResult, setOrderResult] = useState(null);
+  const shipping = parseFloat(process.env.NEXT_PUBLIC_SHIPPING || '6.50');
+
+  useEffect(()=>{
+    fetch('/data/products.json').then(r=>r.json()).then(setProducts);
+    const saved = localStorage.getItem('yaris_cart');
+    if(saved) setCart(JSON.parse(saved));
+  },[]);
+
+  useEffect(()=>{
+    localStorage.setItem('yaris_cart', JSON.stringify(cart));
+  },[cart]);
+
+  function addToCart(p){
+    setCart(prev=>{
+      const found = prev.find(x=>x.id===p.id);
+      if(found) return prev.map(x=> x.id===p.id ? {...x, quantity: x.quantity +1} : x);
+      return [...prev, {...p, quantity:1}];
+    });
+  }
+  function removeFromCart(id){
+    setCart(prev => prev.filter(x=> x.id!==id));
+  }
+  function subtotal(){
+    return cart.reduce((s,i)=> s + i.price * i.quantity, 0);
+  }
+  async function generateOrder(){
+    if(!name.trim() || !whatsapp.trim()){ alert('Nombre y WhatsApp son obligatorios'); return; }
+    if(cart.length===0){ alert('Carrito vacío'); return; }
+    const items = cart.map(i=>({ product_id: i.id, title: i.title, unit_price: i.price, quantity: i.quantity }));
+    const body = { name, whatsapp, items };
+    const res = await fetch('/api/orders', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const json = await res.json();
+    if(!res.ok){ alert('Error: ' + (json.error || JSON.stringify(json))); return; }
+    setOrderResult(json.order);
+    // clear cart
+    setCart([]);
+    localStorage.removeItem('yaris_cart');
+  }
+
+  return (
+    <div style={{fontFamily:'Arial, sans-serif', padding:20}}>
+      <h1>Yaris Collections — Tienda</h1>
+      <div style={{display:'flex', gap:20}}>
+        <div style={{flex:2}}>
+          <div style={{display:'grid', gridTemplateColumns:'repeat(2,1fr)', gap:20}}>
+            {products.map(p=>(
+              <div key={p.id} style={{background:'#fff', padding:12, borderRadius:8}}>
+                <img src={p.image_url} alt={p.title} style={{width:'100%', height:240, objectFit:'cover', borderRadius:6}}/>
+                <h3>{p.title}</h3>
+                <div>${p.price.toFixed(2)}</div>
+                <button onClick={()=>addToCart(p)} style={{marginTop:8, padding:'8px 12px', background:'#ff4d7a', color:'#fff', border:'none', borderRadius:6}}>Agregar</button>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div style={{flex:1, background:'#fff', padding:12, borderRadius:8}}>
+          <h2>Carrito</h2>
+          {cart.length===0 && <div>Vacío</div>}
+          {cart.map(i=>(
+            <div key={i.id} style={{display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:8}}>
+              <div>{i.title} x{i.quantity}</div>
+              <div>${(i.price * i.quantity).toFixed(2)} <button onClick={()=>removeFromCart(i.id)} style={{marginLeft:8}}>Eliminar</button></div>
+            </div>
+          ))}
+          <hr/>
+          <div>Subtotal: ${subtotal().toFixed(2)}</div>
+          <div>Envío: ${shipping.toFixed(2)}</div>
+          <div><strong>Total: ${(subtotal()+shipping).toFixed(2)}</strong></div>
+          <hr/>
+          <div>
+            <input placeholder="Nombre" value={name} onChange={e=>setName(e.target.value)} style={{width:'100%', padding:8, marginBottom:8}}/>
+            <input placeholder="WhatsApp (ej: 50761234567)" value={whatsapp} onChange={e=>setWhatsapp(e.target.value)} style={{width:'100%', padding:8, marginBottom:8}}/>
+            <button onClick={generateOrder} style={{width:'100%', padding:10, background:'#2b8aef', color:'#fff', border:'none', borderRadius:6}}>Generar pedido</button>
+          </div>
+          {orderResult && (
+            <div style={{marginTop:12, padding:8, background:'#f6f6f6'}}>
+              <h3>Pedido generado</h3>
+              <div>Orden: {orderResult.orderNumber}</div>
+              <div>Subtotal: ${parseFloat(orderResult.subtotal).toFixed(2)}</div>
+              <div>Envío: ${parseFloat(orderResult.shipping).toFixed(2)}</div>
+              <div><strong>Total: ${parseFloat(orderResult.total).toFixed(2)}</strong></div>
+              <div style={{marginTop:8}}>
+                <button onClick={()=>navigator.clipboard.writeText(JSON.stringify(orderResult))}>Copiar voucher</button>
+                <button onClick={()=>{
+                  const text = `Pedido ${orderResult.orderNumber}%0ASubtotal: $${parseFloat(orderResult.subtotal).toFixed(2)}%0AEnvio: $${parseFloat(orderResult.shipping).toFixed(2)}%0ATotal: $${parseFloat(orderResult.total).toFixed(2)}%0ACliente: ${name}%0AWhatsApp: ${whatsapp}`;
+                  window.open(`https://wa.me/${whatsapp.replace(/\\D/g,'')}?text=${encodeURIComponent(text)}`,'_blank');
+                }} style={{marginLeft:8}}>Enviar por WhatsApp</button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+create extension if not exists pgcrypto;
+
+create table products (
+  id uuid primary key default gen_random_uuid(),
+  sku text,
+  title text not null,
+  description text,
+  price numeric(10,2) not null default 0,
+  image_url text,
+  created_at timestamptz default now()
+);
+
+create table orders (
+  id uuid primary key default gen_random_uuid(),
+  order_number text not null unique,
+  customer_name text not null,
+  customer_whatsapp text not null,
+  subtotal numeric(10,2) not null,
+  shipping numeric(10,2) not null,
+  total numeric(10,2) not null,
+  status text not null default 'pending',
+  created_at timestamptz default now()
+);
+
+create table order_items (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid references orders(id) on delete cascade,
+  product_id uuid,
+  title text,
+  unit_price numeric(10,2),
+  quantity integer,
+  line_total numeric(10,2)
+);
+
+create table order_counters (
+  day text primary key,
+  seq integer not null default 0
+);
+html,body{margin:0;padding:0;background:#fff;font-family:Arial, sans-serif}
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+}
+
+module.exports = nextConfig
+{
+  "name": "yaris-pedidos-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start -p 3000"
+  },
+  "dependencies": {
+    "next": "13.5.6",
+    "react": "18.2.0",
+    "react-dom": "18.2.0",
+    "pg": "8.11.0"
+  }
+}
+
+# Yaris Pedidos App (Next.js + Postgres)
+App lista para desplegar en Vercel + Supabase (o cualquier Postgres compatible).
+... (ver README en paquete)
